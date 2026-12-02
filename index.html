@@ -460,13 +460,15 @@ function getTierAmount(tier, monthKey){
   return tier.amount;
 }
 function getCardTotal(card, monthKey){
-  const fixedSum = (card.fixedItems || []).filter(f => !f.excluded).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
+  // 고정지출실적은 그 달에 실제 날짜를 입력해둔 항목만 실적/결제에 합산한다.
+  // (금액 자체는 매달 리셋되지 않지만, 날짜는 매달 새로 입력해야 그 달 실적으로 잡힘)
+  const fixedSum = (card.fixedItems || []).filter(f => !f.excluded && getFixedItemDate(f, monthKey)).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
   const entries = (state.cardEntries[monthKey] || {})[card.id] || [];
   const countedEntries = entries.filter(e => !e.excluded).reduce((s,e) => s + e.amount, 0);
   return fixedSum + countedEntries;
 }
 function getCardPaidTotal(card, monthKey){
-  const fixedSum = (card.fixedItems || []).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
+  const fixedSum = (card.fixedItems || []).filter(f => getFixedItemDate(f, monthKey)).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
   const entries = (state.cardEntries[monthKey] || {})[card.id] || [];
   return fixedSum + entries.reduce((s,e) => s + e.amount, 0);
 }
@@ -983,12 +985,12 @@ function openCardEntriesModal(cardId){
     const fMemo = getFixedItemMemo(f, viewMonth);
     return `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);">
       <div>
-        <span style="font-size:13px;">${f.label}</span>${f.excluded ? `<span style="font-size:10px;color:var(--muted);border:0.5px solid var(--border);border-radius:4px;padding:1px 5px;margin-left:6px;">실적제외</span>` : ''}
+        <span style="font-size:13px;">${f.label}</span>${f.excluded ? `<span style="font-size:10px;color:var(--muted);border:0.5px solid var(--border);border-radius:4px;padding:1px 5px;margin-left:6px;">실적제외</span>` : (!fDate ? `<span style="font-size:10px;color:var(--muted);border:0.5px solid var(--border);border-radius:4px;padding:1px 5px;margin-left:6px;">날짜 미입력·미반영</span>` : '')}
         ${fDate ? `<p style="font-size:11px;color:var(--muted);margin:2px 0 0;">${fDate}</p>` : ''}
         ${fMemo ? `<p style="font-size:11px;color:var(--muted);margin:2px 0 0;white-space:pre-wrap;">${fMemo}</p>` : ''}
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
-        <span style="font-size:13px;${f.excluded ? 'color:var(--muted);' : ''}">${formatWon(getFixedItemAmount(f, viewMonth))}</span>
+        <span style="font-size:13px;${f.excluded || !fDate ? 'color:var(--muted);' : ''}">${formatWon(getFixedItemAmount(f, viewMonth))}</span>
         <button class="iconbtn" onclick="openFixedItemModal('${cardId}','${f.id}')">✎</button>
       </div>
     </div>`;
@@ -1965,7 +1967,7 @@ function confirmImport(){
 }
 
 /* ---------- INIT ---------- */
-const APP_VERSION = 'v39';
+const APP_VERSION = 'v40';
 function updateDateLabel(){
   const d = new Date();
   document.getElementById('screenDate').textContent = (d.getMonth()+1) + '월 ' + d.getDate() + '일 · ' + APP_VERSION;
