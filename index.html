@@ -116,6 +116,8 @@ function defaultData(){
     transferChecks: {},
     transferActuals: {},
     transferBudgets: {},
+    transferLabels: {},
+    entityProps: {},
     transferBudgetEntries: {},
     transferActualEntries: {},
     cards: [
@@ -153,6 +155,8 @@ function parseWonFromLabel(label){
 function migrateState(s){
   if(!s.transferActuals) s.transferActuals = {};
   if(!s.transferBudgets) s.transferBudgets = {};
+  if(!s.transferLabels) s.transferLabels = {};
+  if(!s.entityProps) s.entityProps = {};
   if(!s.transferBudgetEntries) s.transferBudgetEntries = {};
   if(!s.transferActualEntries) s.transferActualEntries = {};
   if(!s.cardEntries) s.cardEntries = {};
@@ -430,6 +434,39 @@ function getEffectiveBudget(item, monthKey){
   if(overrides.length) return state.transferBudgets[overrides[overrides.length - 1]][item.id];
   return item.budget;
 }
+function getTransferLabel(item, monthKey){
+  // 은행/내용은 예산처럼 "그 달부터 적용" 방식: 그 달 이전(포함) 가장 최근 수정값을 쓰고, 없으면 항목 기본값
+  const store = state.transferLabels || {};
+  const keys = Object.keys(store).filter(k => k <= monthKey && store[k][item.id] !== undefined).sort();
+  const rec = keys.length ? store[keys[keys.length - 1]][item.id] : null;
+  return {
+    bank: rec && rec.bank !== undefined ? rec.bank : item.bank,
+    memo: rec && rec.memo !== undefined ? rec.memo : item.memo
+  };
+}
+function isActiveIn(item, monthKey){
+  return (!item.createdMonth || item.createdMonth <= monthKey) && (!item.endedMonth || monthKey < item.endedMonth);
+}
+// 이름·혜택·실적제외처럼 "이 달부터 적용"되는 값: 그 달 이전(포함) 가장 최근 수정값, 없으면 항목 기본값
+function getProp(id, field, monthKey, fallback){
+  const store = state.entityProps || {};
+  const keys = Object.keys(store).filter(k => k <= monthKey && store[k][id] && store[k][id][field] !== undefined).sort();
+  return keys.length ? store[keys[keys.length - 1]][id][field] : fallback;
+}
+function setProps(monthKey, id, obj){
+  if(!state.entityProps) state.entityProps = {};
+  if(!state.entityProps[monthKey]) state.entityProps[monthKey] = {};
+  state.entityProps[monthKey][id] = Object.assign({}, state.entityProps[monthKey][id] || {}, obj);
+}
+function getCardName(c, mk){ return getProp(c.id, 'name', mk, c.name); }
+function getFixedLabel(f, mk){ return getProp(f.id, 'label', mk, f.label); }
+function isFixedExcluded(f, mk){ return !!getProp(f.id, 'excluded', mk, f.excluded); }
+function getTierBenefit(t, mk){ return getProp(t.id, 'benefit', mk, t.benefit); }
+function getSourceName(src, mk){ return getProp(src.id, 'name', mk, src.name); }
+function getVisibleCards(mk){ return state.cards.filter(c => isActiveIn(c, mk)); }
+function getVisibleFixedItems(card, mk){ return (card.fixedItems || []).filter(f => isActiveIn(f, mk)); }
+function getVisibleTiers(card, mk){ return (card.tiers || []).filter(t => isActiveIn(t, mk)); }
+function getVisibleIncomeSources(mk){ return state.incomeSources.filter(src => isActiveIn(src, mk)); }
 function getActualAmount(item, monthKey){
   const entries = (state.transferActualEntries[monthKey] || {})[item.id];
   if(entries && entries.length) return entries.reduce((s,e) => s + e.amount, 0);
@@ -462,19 +499,19 @@ function getTierAmount(tier, monthKey){
 function getCardTotal(card, monthKey){
   // 고정지출실적은 그 달에 실제 날짜를 입력해둔 항목만 실적/결제에 합산한다.
   // (금액 자체는 매달 리셋되지 않지만, 날짜는 매달 새로 입력해야 그 달 실적으로 잡힘)
-  const fixedSum = (card.fixedItems || []).filter(f => !f.excluded && getFixedItemDate(f, monthKey)).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
+  const fixedSum = getVisibleFixedItems(card, monthKey).filter(f => !isFixedExcluded(f, monthKey) && getFixedItemDate(f, monthKey)).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
   const entries = (state.cardEntries[monthKey] || {})[card.id] || [];
   const countedEntries = entries.filter(e => !e.excluded).reduce((s,e) => s + e.amount, 0);
   return fixedSum + countedEntries;
 }
 function getCardPaidTotal(card, monthKey){
-  const fixedSum = (card.fixedItems || []).filter(f => getFixedItemDate(f, monthKey)).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
+  const fixedSum = getVisibleFixedItems(card, monthKey).filter(f => getFixedItemDate(f, monthKey)).reduce((s,f) => s + getFixedItemAmount(f, monthKey), 0);
   const entries = (state.cardEntries[monthKey] || {})[card.id] || [];
   return fixedSum + entries.reduce((s,e) => s + e.amount, 0);
 }
 function getCardTiers(card, monthKey){
-  return (card.tiers || [])
-    .map(t => Object.assign({}, t, { amount: getTierAmount(t, monthKey) }))
+  return getVisibleTiers(card, monthKey)
+    .map(t => Object.assign({}, t, { amount: getTierAmount(t, monthKey), benefit: getTierBenefit(t, monthKey) }))
     .sort((a,b) => a.amount - b.amount);
 }
 function getCardFinalTarget(card, monthKey){
@@ -568,7 +605,7 @@ function renderHome(){
   const checks = state.transferChecks[monthKey] || {};
   const todoTransfers = getVisibleTransfers(monthKey).filter(t => !checks[t.id]);
 
-  const todoCards = state.cards.filter(c => {
+  const todoCards = getVisibleCards(monthKey).filter(c => {
     const finalTarget = getCardFinalTarget(c, monthKey);
     return finalTarget && getCardTotal(c, monthKey) < finalTarget;
   });
@@ -592,8 +629,9 @@ function renderHome(){
     if(todoTransfers.length){
       html += `<div class="card">`;
       todoTransfers.forEach(t => {
+        const tl = getTransferLabel(t, monthKey);
         html += `<div class="row" onclick="switchTab('transfer')" style="cursor:pointer">
-          <div class="info"><p class="title">${t.bank} 이체 아직 안 함</p><p class="desc">${t.memo} · 예산 ${formatWon(getEffectiveBudget(t, monthKey))}</p></div>
+          <div class="info"><p class="title">${tl.bank} 이체 아직 안 함</p><p class="desc">${tl.memo} · 예산 ${formatWon(getEffectiveBudget(t, monthKey))}</p></div>
         </div>`;
       });
       html += `</div>`;
@@ -607,7 +645,7 @@ function renderHome(){
         const pending = tiers.find(t => cur < t.amount);
         const stageLabel = achieved.length ? `${achieved.length}단계 달성 · ` : '';
         html += `<div class="row" onclick="switchTab('cards')" style="cursor:pointer">
-          <div class="info"><p class="title">${c.name} 목표 미달성</p><p class="desc">${stageLabel}${achieved.length + 1}단계까지 ${formatWon(pending.amount - cur)} 남음</p></div>
+          <div class="info"><p class="title">${getCardName(c, monthKey)} 목표 미달성</p><p class="desc">${stageLabel}${achieved.length + 1}단계까지 ${formatWon(pending.amount - cur)} 남음</p></div>
         </div>`;
       });
       html += `</div>`;
@@ -640,7 +678,7 @@ function renderTransfer(){
   let html = renderMonthNav();
 
   const incomeVals = state.incomeMonthly[viewMonth] || {};
-  const incomeTotal = state.incomeSources.reduce((s,src) => s + (incomeVals[src.id] || 0), 0);
+  const incomeTotal = getVisibleIncomeSources(viewMonth).reduce((s,src) => s + (incomeVals[src.id] || 0), 0);
   const logTotal = getIncomeLogTotal(viewMonth);
   const incomeGrand = incomeTotal + logTotal;
   const remainder = incomeGrand - total;
@@ -674,12 +712,13 @@ function renderTransfer(){
     const on = !!checks[t.id];
     const actual = getActualAmount(t, viewMonth);
     const budget = getEffectiveBudget(t, viewMonth);
+    const tl = getTransferLabel(t, viewMonth);
     html += `<div class="row" style="display:block">
       <div style="display:flex;align-items:center;gap:10px;">
         <div class="check ${on ? 'done' : ''}" onclick="toggleTransfer('${t.id}')">✓</div>
         <div class="info">
-          <p class="title">${t.bank}</p>
-          <p class="desc">${t.memo}</p>
+          <p class="title">${tl.bank}</p>
+          <p class="desc">${tl.memo}</p>
           ${actual != null ? `<p class="desc" style="color:var(--accent)">실이체 ${formatWon(actual)}</p>` : ''}
         </div>
         <span class="amt">예산 ${formatWon(budget)}</span>
@@ -716,20 +755,23 @@ function updateIncomeAmount(sourceId, val){
   saveState(); render();
 }
 function moveIncomeSource(id, delta){
-  const idx = state.incomeSources.findIndex(s => s.id === id);
+  const visible = getVisibleIncomeSources(viewMonth);
+  const idx = visible.findIndex(s => s.id === id);
   const newIdx = idx + delta;
-  if(newIdx < 0 || newIdx >= state.incomeSources.length) return;
-  [state.incomeSources[idx], state.incomeSources[newIdx]] = [state.incomeSources[newIdx], state.incomeSources[idx]];
+  if(newIdx < 0 || newIdx >= visible.length) return;
+  const a = state.incomeSources.indexOf(visible[idx]), b = state.incomeSources.indexOf(visible[newIdx]);
+  [state.incomeSources[a], state.incomeSources[b]] = [state.incomeSources[b], state.incomeSources[a]];
   saveState(); render(); openIncomeManageModal();
 }
 function openIncomeManageModal(){
   const modal = document.getElementById('modalContent');
   const incomeVals = state.incomeMonthly[viewMonth] || {};
   let html = `<p style="font-size:14px;font-weight:500;margin:0 0 10px;">급여</p>`;
-  html += state.incomeSources.length ? state.incomeSources.map((src,i) => {
+  const visibleSources = getVisibleIncomeSources(viewMonth);
+  html += visibleSources.length ? visibleSources.map((src,i) => {
     const val = incomeVals[src.id] || 0;
     return `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);">
-      <span style="font-size:13px;">${src.name}</span>
+      <span style="font-size:13px;">${getSourceName(src, viewMonth)}</span>
       <div style="display:flex;align-items:center;gap:6px;">
         <input type="number" value="${val || ''}" placeholder="0" style="width:100px;text-align:right;padding:6px;border:1px solid var(--border);border-radius:6px;" onchange="updateIncomeAmount('${src.id}',this.value)">
         <button class="iconbtn" onclick="moveIncomeSource('${src.id}',-1)">▲</button>
@@ -763,7 +805,7 @@ function openIncomeSourceModal(id){
   const item = id ? state.incomeSources.find(s => s.id === id) : null;
   const modal = document.getElementById('modalContent');
   modal.innerHTML = `
-    <div class="field"><label>항목 이름</label><input id="f-iname" value="${item ? item.name : ''}" placeholder="예: 급여(2차)"></div>
+    <div class="field"><label>항목 이름 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-iname" value="${item ? getSourceName(item, viewMonth) : ''}" placeholder="예: 급여(2차)"></div>
     <div class="modal-actions">
       ${item ? `<button class="btn btn-danger" onclick="deleteIncomeSource('${id}')">삭제</button>` : ''}
       <button class="btn" onclick="openIncomeManageModal()">취소</button>
@@ -775,15 +817,20 @@ function saveIncomeSource(id){
   const name = document.getElementById('f-iname').value.trim();
   if(!name){ alert('항목 이름을 입력해줘'); return; }
   if(id){
-    state.incomeSources.find(s => s.id === id).name = name;
+    setProps(viewMonth, id, { name });
   } else {
-    state.incomeSources.push({ id: uid(), name });
+    state.incomeSources.push({ id: uid(), name, createdMonth: viewMonth });
   }
   saveState(); render(); openIncomeManageModal();
 }
 function deleteIncomeSource(id){
-  confirmDelete('삭제할까요? 되돌릴 수 없어요.', () => {
-    state.incomeSources = state.incomeSources.filter(s => s.id !== id);
+  confirmDelete('삭제할까요? 이번 달부터 목록에서 빠지고, 이전 달 기록은 그대로 남아요.', () => {
+    const item = state.incomeSources.find(s => s.id === id);
+    if(item.createdMonth === viewMonth){
+      state.incomeSources = state.incomeSources.filter(s => s.id !== id);
+    } else {
+      item.endedMonth = viewMonth;
+    }
     saveState(); render(); openIncomeManageModal();
   });
 }
@@ -796,10 +843,11 @@ function openTransferModal(id){
   const item = id ? state.transfers.find(t => t.id === id) : null;
   const actualVal = item ? ((state.transferActuals[viewMonth] || {})[item.id]) : undefined;
   const budgetVal = item ? getEffectiveBudget(item, viewMonth) : '';
+  const labelVal = item ? getTransferLabel(item, viewMonth) : { bank: '', memo: '' };
   const modal = document.getElementById('modalContent');
   modal.innerHTML = `
-    <div class="field"><label>은행</label><input id="f-bank" value="${item ? item.bank : ''}"></div>
-    <div class="field"><label>내용</label><input id="f-memo" value="${item ? item.memo : ''}"></div>
+    <div class="field"><label>은행 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-bank" value="${labelVal.bank}"></div>
+    <div class="field"><label>내용 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-memo" value="${labelVal.memo}"></div>
     <div class="field"><label>예산금액 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-budget" type="number" value="${budgetVal}"></div>
     <div class="field"><label>실이체금액 (${monthLabel(viewMonth)})</label><input id="f-actual" type="number" value="${actualVal != null ? actualVal : ''}"></div>
     <div class="modal-actions">
@@ -818,8 +866,9 @@ function saveTransfer(id){
   if(!bank){ alert('은행을 입력해줘'); return; }
   let itemId = id;
   if(id){
-    const item = state.transfers.find(t => t.id === id);
-    item.bank = bank; item.memo = memo;
+    // 은행/내용은 항목 기본값을 건드리지 않고 이 달부터 적용되는 기록으로만 저장 (이전 달은 그대로)
+    if(!state.transferLabels[viewMonth]) state.transferLabels[viewMonth] = {};
+    state.transferLabels[viewMonth][id] = { bank, memo };
     if(!state.transferBudgets[viewMonth]) state.transferBudgets[viewMonth] = {};
     state.transferBudgets[viewMonth][id] = budget;
   } else {
@@ -916,7 +965,7 @@ function renderCards(){
   let nextCard = null;
   let listHtml = `<div class="card">`;
 
-  state.cards.forEach((c, i) => {
+  getVisibleCards(viewMonth).forEach((c, i) => {
     const cur = getCardTotal(c, viewMonth);
     const paid = getCardPaidTotal(c, viewMonth);
     const tiers = getCardTiers(c, viewMonth);
@@ -925,7 +974,7 @@ function renderCards(){
 
     listHtml += `<div class="row" style="display:block">
       <div style="display:flex;justify-content:space-between;align-items:center">
-        <span class="title">${i+1}. ${c.name}</span>
+        <span class="title">${i+1}. ${getCardName(c, viewMonth)}</span>
         <div>
           <button class="iconbtn" onclick="moveCard('${c.id}',-1)">▲</button>
           <button class="iconbtn" onclick="moveCard('${c.id}',1)">▼</button>
@@ -959,7 +1008,7 @@ function renderCards(){
 
   let html = renderMonthNav();
   if(nextCard){
-    html += `<div class="banner">다음 지출은 ${nextCard.name}로</div>`;
+    html += `<div class="banner">다음 지출은 ${getCardName(nextCard, viewMonth)}로</div>`;
   }
   html += listHtml;
   el.innerHTML = html;
@@ -969,11 +1018,11 @@ function openCardEntriesModal(cardId){
   const entries = ((state.cardEntries[viewMonth] || {})[cardId] || []).slice().sort((a,b) => b.date.localeCompare(a.date));
   const countedTotal = getCardTotal(card, viewMonth);
   const paidTotal = getCardPaidTotal(card, viewMonth);
-  let html = `<p style="font-size:14px;font-weight:500;margin:0 0 4px;">${card.name} 지출내역</p>`;
+  let html = `<p style="font-size:14px;font-weight:500;margin:0 0 4px;">${getCardName(card, viewMonth)} 지출내역</p>`;
   html += `<p class="desc" style="margin:0 0 10px;">실적 인정 ${formatWon(countedTotal)}${paidTotal !== countedTotal ? ` · 실제 결제 ${formatWon(paidTotal)}` : ''}</p>`;
 
   html += `<p style="font-size:13px;font-weight:500;margin:14px 0 6px;">고정지출실적</p>`;
-  const sortedFixedItems = (card.fixedItems || []).slice().sort((a,b) => {
+  const sortedFixedItems = getVisibleFixedItems(card, viewMonth).slice().sort((a,b) => {
     const da = getFixedItemDate(a, viewMonth), db = getFixedItemDate(b, viewMonth);
     if(!da && !db) return 0;
     if(!da) return 1;
@@ -983,14 +1032,15 @@ function openCardEntriesModal(cardId){
   html += sortedFixedItems.length ? sortedFixedItems.map(f => {
     const fDate = getFixedItemDate(f, viewMonth);
     const fMemo = getFixedItemMemo(f, viewMonth);
+    const fEx = isFixedExcluded(f, viewMonth);
     return `<div style="display:flex;justify-content:space-between;align-items:center;padding:6px 0;border-bottom:1px solid var(--border);">
       <div>
-        <span style="font-size:13px;">${f.label}</span>${f.excluded ? `<span style="font-size:10px;color:var(--muted);border:0.5px solid var(--border);border-radius:4px;padding:1px 5px;margin-left:6px;">실적제외</span>` : (!fDate ? `<span style="font-size:10px;color:var(--muted);border:0.5px solid var(--border);border-radius:4px;padding:1px 5px;margin-left:6px;">날짜 미입력·미반영</span>` : '')}
+        <span style="font-size:13px;">${getFixedLabel(f, viewMonth)}</span>${fEx ? `<span style="font-size:10px;color:var(--muted);border:0.5px solid var(--border);border-radius:4px;padding:1px 5px;margin-left:6px;">실적제외</span>` : (!fDate ? `<span style="font-size:10px;color:var(--muted);border:0.5px solid var(--border);border-radius:4px;padding:1px 5px;margin-left:6px;">날짜 미입력·미반영</span>` : '')}
         ${fDate ? `<p style="font-size:11px;color:var(--muted);margin:2px 0 0;">${fDate}</p>` : ''}
         ${fMemo ? `<p style="font-size:11px;color:var(--muted);margin:2px 0 0;white-space:pre-wrap;">${fMemo}</p>` : ''}
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
-        <span style="font-size:13px;${f.excluded || !fDate ? 'color:var(--muted);' : ''}">${formatWon(getFixedItemAmount(f, viewMonth))}</span>
+        <span style="font-size:13px;${fEx || !fDate ? 'color:var(--muted);' : ''}">${formatWon(getFixedItemAmount(f, viewMonth))}</span>
         <button class="iconbtn" onclick="openFixedItemModal('${cardId}','${f.id}')">✎</button>
       </div>
     </div>`;
@@ -1058,12 +1108,12 @@ function openFixedItemModal(cardId, itemId){
   const memoVal = item ? getFixedItemMemo(item, viewMonth) : '';
   const modal = document.getElementById('modalContent');
   modal.innerHTML = `
-    <div class="field"><label>항목명</label><input id="f-flabel" value="${item ? item.label : ''}" placeholder="예: 통신비"></div>
+    <div class="field"><label>항목명 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-flabel" value="${item ? getFixedLabel(item, viewMonth) : ''}" placeholder="예: 통신비"></div>
     <div class="field"><label>날짜 (${monthLabel(viewMonth)})</label><input id="f-fdate" type="date" value="${dateVal || ''}"></div>
     <div class="field"><label>금액 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-famount" type="number" value="${amountVal}"></div>
     <div class="field" style="display:flex;align-items:center;gap:8px;">
-      <input type="checkbox" id="f-fexcluded" style="width:auto;" ${item && item.excluded ? 'checked' : ''}>
-      <label for="f-fexcluded" style="margin:0;font-size:13px;color:var(--text);">이 항목은 카드 실적에서 제외</label>
+      <input type="checkbox" id="f-fexcluded" style="width:auto;" ${item && isFixedExcluded(item, viewMonth) ? 'checked' : ''}>
+      <label for="f-fexcluded" style="margin:0;font-size:13px;color:var(--text);">이 항목은 카드 실적에서 제외 (${monthLabel(viewMonth)}부터)</label>
     </div>
     <div class="field"><label>메모 (${monthLabel(viewMonth)}, 선택)</label><textarea id="f-fmemo" rows="3" style="width:100%;padding:10px;border:1px solid var(--border);border-radius:8px;font-size:14px;font-family:inherit;resize:vertical;box-sizing:border-box;">${memoVal}</textarea></div>
     <div class="modal-actions">
@@ -1084,13 +1134,12 @@ function saveFixedItem(cardId, itemId){
   if(!card.fixedItems) card.fixedItems = [];
   let targetId = itemId;
   if(itemId){
-    const item = card.fixedItems.find(f => f.id === itemId);
-    item.label = label; item.excluded = excluded;
+    setProps(viewMonth, itemId, { label, excluded });
     if(!state.cardFixedAmounts[viewMonth]) state.cardFixedAmounts[viewMonth] = {};
     state.cardFixedAmounts[viewMonth][itemId] = parseInt(amountRaw, 10) || 0;
   } else {
     targetId = uid();
-    card.fixedItems.push({ id: targetId, label, amount: parseInt(amountRaw, 10) || 0, excluded });
+    card.fixedItems.push({ id: targetId, label, amount: parseInt(amountRaw, 10) || 0, excluded, createdMonth: viewMonth });
   }
   if(!state.cardFixedDates[viewMonth]) state.cardFixedDates[viewMonth] = {};
   if(date || memo) state.cardFixedDates[viewMonth][targetId] = { date, memo };
@@ -1098,9 +1147,14 @@ function saveFixedItem(cardId, itemId){
   saveState(); render(); openCardEntriesModal(cardId);
 }
 function deleteFixedItem(cardId, itemId){
-  confirmDelete('삭제할까요? 되돌릴 수 없어요.', () => {
+  confirmDelete('삭제할까요? 이번 달부터 목록에서 빠지고, 이전 달 기록은 그대로 남아요.', () => {
     const card = state.cards.find(c => c.id === cardId);
-    card.fixedItems = card.fixedItems.filter(f => f.id !== itemId);
+    const item = card.fixedItems.find(f => f.id === itemId);
+    if(item.createdMonth === viewMonth){
+      card.fixedItems = card.fixedItems.filter(f => f.id !== itemId);
+    } else {
+      item.endedMonth = viewMonth;
+    }
     saveState(); render(); openCardEntriesModal(cardId);
   });
 }
@@ -1111,17 +1165,18 @@ function deleteCardEntry(cardId, entryId){
   });
 }
 function moveCard(id, delta){
-  const idx = state.cards.findIndex(c => c.id === id);
+  const visible = getVisibleCards(viewMonth);
+  const idx = visible.findIndex(c => c.id === id);
   const newIdx = idx + delta;
-  if(newIdx < 0 || newIdx >= state.cards.length) return;
-  const arr = state.cards;
-  [arr[idx], arr[newIdx]] = [arr[newIdx], arr[idx]];
+  if(newIdx < 0 || newIdx >= visible.length) return;
+  const a = state.cards.indexOf(visible[idx]), b = state.cards.indexOf(visible[newIdx]);
+  [state.cards[a], state.cards[b]] = [state.cards[b], state.cards[a]];
   saveState(); render();
 }
 function openCardTiersModal(cardId){
   const card = state.cards.find(c => c.id === cardId);
   const tiers = getCardTiers(card, viewMonth);
-  let html = `<p style="font-size:14px;font-weight:500;margin:0 0 10px;">${card.name} 목표 단계</p>`;
+  let html = `<p style="font-size:14px;font-weight:500;margin:0 0 10px;">${getCardName(card, viewMonth)} 목표 단계</p>`;
   html += tiers.length ? tiers.map((t,i) => `<div style="display:flex;justify-content:space-between;align-items:center;padding:8px 0;border-bottom:1px solid var(--border);">
       <div>
         <span style="font-size:13px;">${i+1}단계 · ${formatWon(t.amount)}</span>
@@ -1142,7 +1197,7 @@ function openTierModal(cardId, tierId){
   const amountVal = item ? getTierAmount(item, viewMonth) : '';
   document.getElementById('modalContent').innerHTML = `
     <div class="field"><label>목표금액 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-tamount" type="number" value="${amountVal}"></div>
-    <div class="field"><label>혜택 내용</label><input id="f-tbenefit" value="${item ? item.benefit : ''}" placeholder="예: 스타벅스 할인"></div>
+    <div class="field"><label>혜택 내용 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-tbenefit" value="${item ? (getTierBenefit(item, viewMonth) || '') : ''}" placeholder="예: 스타벅스 할인"></div>
     <div class="modal-actions">
       ${item ? `<button class="btn btn-danger" onclick="deleteTier('${cardId}','${tierId}')">삭제</button>` : ''}
       <button class="btn" onclick="openCardTiersModal('${cardId}')">취소</button>
@@ -1158,18 +1213,23 @@ function saveTier(cardId, tierId){
   if(!card.tiers) card.tiers = [];
   if(tierId){
     const item = card.tiers.find(t => t.id === tierId);
-    item.benefit = benefit;
+    setProps(viewMonth, tierId, { benefit });
     if(!state.cardTierAmounts[viewMonth]) state.cardTierAmounts[viewMonth] = {};
     state.cardTierAmounts[viewMonth][tierId] = amount;
   } else {
-    card.tiers.push({ id: uid(), amount, benefit });
+    card.tiers.push({ id: uid(), amount, benefit, createdMonth: viewMonth });
   }
   saveState(); render(); openCardTiersModal(cardId);
 }
 function deleteTier(cardId, tierId){
-  confirmDelete('삭제할까요? 되돌릴 수 없어요.', () => {
+  confirmDelete('삭제할까요? 이번 달부터 목록에서 빠지고, 이전 달 기록은 그대로 남아요.', () => {
     const card = state.cards.find(c => c.id === cardId);
-    card.tiers = card.tiers.filter(t => t.id !== tierId);
+    const item = card.tiers.find(t => t.id === tierId);
+    if(item.createdMonth === viewMonth){
+      card.tiers = card.tiers.filter(t => t.id !== tierId);
+    } else {
+      item.endedMonth = viewMonth;
+    }
     saveState(); render(); openCardTiersModal(cardId);
   });
 }
@@ -1177,7 +1237,7 @@ function openCardModal(id){
   const item = id ? state.cards.find(c => c.id === id) : null;
   const modal = document.getElementById('modalContent');
   modal.innerHTML = `
-    <div class="field"><label>카드명</label><input id="f-name" value="${item ? item.name : ''}"></div>
+    <div class="field"><label>카드명 (${monthLabel(viewMonth)}부터 적용)</label><input id="f-name" value="${item ? getCardName(item, viewMonth) : ''}"></div>
     <div class="modal-actions">
       ${item ? `<button class="btn btn-danger" onclick="deleteCard('${id}')">삭제</button>` : ''}
       <button class="btn" onclick="closeModal()">취소</button>
@@ -1189,16 +1249,20 @@ function saveCard(id){
   const name = document.getElementById('f-name').value.trim();
   if(!name){ alert('카드명을 입력해줘'); return; }
   if(id){
-    const item = state.cards.find(c => c.id === id);
-    item.name = name;
+    setProps(viewMonth, id, { name });
   } else {
-    state.cards.push({ id: uid(), name, fixedItems: [], tiers: [] });
+    state.cards.push({ id: uid(), name, fixedItems: [], tiers: [], createdMonth: viewMonth });
   }
   saveState(); closeModal(); render();
 }
 function deleteCard(id){
-  confirmDelete('삭제할까요? 되돌릴 수 없어요.', () => {
-    state.cards = state.cards.filter(c => c.id !== id);
+  confirmDelete('삭제할까요? 이번 달부터 목록에서 빠지고, 이전 달 기록은 그대로 남아요.', () => {
+    const item = state.cards.find(c => c.id === id);
+    if(item.createdMonth === viewMonth){
+      state.cards = state.cards.filter(c => c.id !== id);
+    } else {
+      item.endedMonth = viewMonth;
+    }
     saveState(); closeModal(); render();
   });
 }
@@ -1967,7 +2031,7 @@ function confirmImport(){
 }
 
 /* ---------- INIT ---------- */
-const APP_VERSION = 'v40';
+const APP_VERSION = 'v42';
 function updateDateLabel(){
   const d = new Date();
   document.getElementById('screenDate').textContent = (d.getMonth()+1) + '월 ' + d.getDate() + '일 · ' + APP_VERSION;
